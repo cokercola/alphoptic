@@ -32,12 +32,6 @@
   </url>
 
   <url>
-    <loc>https://alphoptic.com/trades/index.html</loc>
-    <changefreq>daily</changefreq>
-    <priority>0.7</priority>
-  </url>
-
-  <url>
     <loc>https://alphoptic.com/watchlist/index.html</loc>
     <changefreq>daily</changefreq>
     <priority>0.6</priority>
@@ -49,6 +43,11 @@
     <priority>0.7</priority>
   </url>
 
+  <url>
+    <loc>https://alphoptic.com/lawmakers/index.html</loc>
+    <changefreq>weekly</changefreq>
+    <priority>0.7</priority>
+  </url>
   <url>
     <loc>https://alphoptic.com/about.html</loc>
     <changefreq>monthly</changefreq>

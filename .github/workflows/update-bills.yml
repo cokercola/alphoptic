@@ -15,10 +15,13 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
+    # The run is incremental and budget-capped (see MAX_* in
+    # scripts/fetch_bills.py), so this is a safety net, not a target.
+    timeout-minutes: 150
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -41,7 +44,11 @@ jobs:
         run: |
           git config user.name "alphoptic-bot"
           git config user.email "actions@github.com"
-          git add data/bills.json data/bills-index.json data/companies.json data/bills-lookup.json
+          git add data/bills.json data/bills-index.json data/companies.json data/company-search.json data/bills-lookup.json
+          # Resume point + retry list for the next run, and the rolling
+          # stats log behind the dashboard's week-over-week deltas.
+          # Neither was committed before, so every run started cold.
+          git add data/pipeline-state.json data/stats-history.json
           [ -d data/bills-chunks ] && git add data/bills-chunks/
           git add data/lawmakers.json data/lawmakers-index.json 2>/dev/null || true
           git diff --staged --quiet || git commit -m "Update legislative signals"

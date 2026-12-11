@@ -1,15 +1,16 @@
 async function loadDashboard() {
-  const [billsRes, signalsRes] = await Promise.all([
-    fetch('data/bills.json'),
-    fetch('data/signals.json').catch(() => null),
+  const [data, signalsData] = await Promise.all([
+    fetchSiteData(),
+    fetch('data/signals.json').then(r => (r.ok ? r.json() : null)).catch(() => null),
   ]);
-  const data = await billsRes.json();
-  const signalsData = signalsRes && signalsRes.ok ? await signalsRes.json() : null;
 
-  document.getElementById('updated-at').textContent =
-    'Updated ' + new Date(data.updated_at).toLocaleString();
+  setUpdatedAt(data.updated_at);
   const stats = data.summary;
-  const wow = stats.week_over_week || {};
+  // When bill data is stale, "this week" and week-over-week deltas would
+  // misdescribe old numbers - show the as-of date and no deltas instead.
+  const stale = isDataStale(data.updated_at);
+  const wow = stale ? {} : (stats.week_over_week || {});
+  const billCaption = stale ? `as of ${formatDataDate(data.updated_at)}` : 'this week';
 
   // Industries flagged (30-day distinct-industry count from
   // signals.json) replaces the old bills.json-sourced "new signals
@@ -29,7 +30,7 @@ async function loadDashboard() {
       label: 'Bills tracked',
       value: stats.bills_tracked.toLocaleString(),
       delta: wow.bills_tracked,
-      caption: 'this week',
+      caption: billCaption,
     })}
     ${statCardHTML({
       href: '/bills/index.html?impact=high',
@@ -37,7 +38,7 @@ async function loadDashboard() {
       value: stats.high_impact,
       valueColor: 'var(--orange)',
       delta: wow.high_impact,
-      caption: 'this week',
+      caption: billCaption,
     })}
     ${statCardHTML({
       href: '/#unusual-attention',
@@ -51,7 +52,7 @@ async function loadDashboard() {
       label: 'Industries tracked',
       value: stats.industries_affected,
       delta: wow.industries_affected,
-      caption: 'this week',
+      caption: billCaption,
       tooltip: typeof industriesTaxonomyInfoIcon === 'function' ? industriesTaxonomyInfoIcon() : '',
     })}
   `;
@@ -59,13 +60,11 @@ async function loadDashboard() {
 
   renderCommunityHighlight('community-highlight', data, 3);
 
-  const tickers = {};
-  data.signals.forEach(s => (Array.isArray(s.companies) ? s.companies : []).forEach(c => {
-    if (!tickers[c.ticker]) tickers[c.ticker] = { ...c, industry: s.industry };
-  }));
+  // Top company exposures, precomputed by the pipeline (summary.watchlist_preview).
+  const preview = Array.isArray(stats.watchlist_preview) ? stats.watchlist_preview : [];
   const watchlist = document.getElementById('watchlist');
   const signFor = (effect) => effect === 'negative' ? '-' : effect === 'positive' ? '+' : '±';
-  watchlist.innerHTML = Object.values(tickers).slice(0, 6).map(c => `
+  watchlist.innerHTML = preview.slice(0, 6).map(c => `
     <div class="watch-row">
       <div>
         <div class="watch-ticker">${c.ticker}</div>

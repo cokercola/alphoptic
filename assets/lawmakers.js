@@ -55,7 +55,7 @@ async function initLawmakersPage() {
 
     const updatedEl = document.getElementById('updated-at');
     if (updatedEl) {
-      updatedEl.textContent = 'Updated ' + new Date(indexData.updated_at).toLocaleString();
+      setUpdatedAt(indexData.updated_at, 'Lawmaker data');
     }
 
     (indexData.lawmakers || []).forEach(row => lawmakersIndexById.set(row.bioguide_id, row));

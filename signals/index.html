@@ -71,7 +71,7 @@ function renderPage(sorted, page) {
         <span>${s.bill_id} — ${s.title}</span>
         <span class="prob ${s.direction}">${s.direction.toUpperCase()} ${s.passage_probability}%${signalInfoIcon(s.direction, s.passage_probability)}</span>
       </div>
-      <div class="signal-sub">${s.industry} · impact ${s.impact_score}/100 · confidence ${s.confidence}% · ${s.companies.map(c => c.ticker).join(', ')}</div>
+      <div class="signal-sub">${s.industry} · impact ${s.impact_score}/100 · confidence ${s.confidence}% · ${(s.tickers || []).join(', ')}</div>
     </a>
   `).join('');
 
@@ -110,7 +110,7 @@ function scrollToListTop() {
 async function init() {
   renderSidebar('signals');
   const data = await fetchSiteData();
-  document.getElementById('updated-at').textContent = 'Updated ' + new Date(data.updated_at).toLocaleString();
+  setUpdatedAt(data.updated_at);
   allSignals = data.signals;
   render('impact');
   document.getElementById('sort-select').addEventListener('change', e => {

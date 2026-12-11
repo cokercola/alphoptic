@@ -119,7 +119,7 @@ async function init() {
 
   const updatedEl = document.getElementById('updated-at');
   if (updatedEl) {
-    updatedEl.textContent = 'Updated ' + new Date(data.updated_at).toLocaleString();
+    setUpdatedAt(data.updated_at);
   }
 
   const bill = data.bills[billId];

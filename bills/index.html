@@ -290,7 +290,7 @@ async function init() {
   const res = await fetch('/data/bills-index.json');
   if (!res.ok) throw new Error('Failed to load /data/bills-index.json');
   const data = await res.json();
-  document.getElementById('updated-at').textContent = 'Updated ' + new Date(data.updated_at).toLocaleString();
+  setUpdatedAt(data.updated_at);
 
   if (!data.bills.length) {
     document.getElementById('bills-body').innerHTML = `<tr><td colspan="6" class="empty-note">No bills tracked yet.</td></tr>`;
