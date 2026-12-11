@@ -61,7 +61,7 @@ async function init() {
   const res = await fetch('/data/companies.json');
   if (!res.ok) throw new Error('Failed to load /data/companies.json');
   const data = await res.json();
-  document.getElementById('updated-at').textContent = 'Updated ' + new Date(data.updated_at).toLocaleString();
+  setUpdatedAt(data.updated_at);
 
   watchlistByTicker = {};
   (data.companies || []).forEach(r => {

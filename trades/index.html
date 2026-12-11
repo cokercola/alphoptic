@@ -12,6 +12,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Trades — Alphoptic</title>
+<meta name="robots" content="noindex">
 <link rel="stylesheet" href="/assets/style.css">
 <link rel="icon" type="image/x-icon" href="/assets/favicon.ico">
 <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
@@ -35,7 +36,9 @@
 <script src="/assets/header.js"></script>
 <script>
 renderSidebar('trades');
-document.getElementById('updated-at').textContent = '';
+setUpdatedAt(null);
 </script>
+<div id="site-footer"></div>
+<script src="/assets/footer.js"></script>
 </body>
 </html>

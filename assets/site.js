@@ -1,7 +1,59 @@
-async function fetchSiteData() {
-  const res = await fetch('/data/bills.json');
-  if (!res.ok) throw new Error('Failed to load /data/bills.json');
-  return res.json();
+// Loads the slim bill index (one row per bill, ~1.2MB compressed) instead
+// of the full bills.json (~35MB raw / ~5MB compressed). Returns the same
+// { updated_at, summary, signals } shape the pages already expect.
+// Memoized, so several widgets on one page share a single download.
+let _siteDataPromise = null;
+function fetchSiteData() {
+  if (!_siteDataPromise) {
+    _siteDataPromise = fetch('/data/bills-index.json')
+      .then(res => {
+        if (!res.ok) throw new Error('Failed to load /data/bills-index.json');
+        return res.json();
+      })
+      .then(d => ({ updated_at: d.updated_at, summary: d.summary || {}, signals: d.bills || [] }))
+      .catch(err => { _siteDataPromise = null; throw err; });
+  }
+  return _siteDataPromise;
+}
+
+// ---- Data freshness -------------------------------------------------
+// Bill data normally refreshes daily. If it falls behind, say so plainly
+// instead of a timestamp that reads like everything is current.
+const STALE_AFTER_DAYS = 3;
+
+function dataAgeDays(iso) {
+  if (!iso) return null;
+  const t = new Date(iso).getTime();
+  if (isNaN(t)) return null;
+  return Math.floor((Date.now() - t) / 86400000);
+}
+
+function formatDataDate(iso) {
+  return new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+function isDataStale(iso) {
+  const age = dataAgeDays(iso);
+  return age !== null && age > STALE_AFTER_DAYS;
+}
+
+// Sets the header's "Updated ..." label. Safe to call before the header
+// has rendered: header.js re-applies the last value when it mounts.
+function setUpdatedAt(iso, label) {
+  window._alphUpdatedAt = { iso, label };
+  const el = document.getElementById('updated-at');
+  if (!el) return;
+  el.classList.remove('stale');
+  el.removeAttribute('title');
+  if (!iso) { el.textContent = ''; return; }
+  const what = label || 'Bill data';
+  if (isDataStale(iso)) {
+    el.classList.add('stale');
+    el.textContent = `${what} as of ${formatDataDate(iso)}`;
+    el.title = `This data hasn't refreshed since ${formatDataDate(iso)} (${dataAgeDays(iso)} days ago). Figures reflect that date.`;
+  } else {
+    el.textContent = `${what} updated ${new Date(iso).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`;
+  }
 }
 function renderSidebar(activePage) {
   const items = [

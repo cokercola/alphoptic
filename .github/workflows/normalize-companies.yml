@@ -11,8 +11,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install dependencies
@@ -28,7 +28,7 @@ jobs:
         run: |
           git config user.name "alphoptic-bot"
           git config user.email "actions@github.com"
-          git add data/bills.json data/bills-index.json data/companies.json
+          git add data/bills.json data/bills-index.json data/companies.json data/company-search.json
           [ -d data/bills-chunks ] && git add data/bills-chunks/
           git diff --staged --quiet || git commit -m "Normalize company tickers against SEC registry"
           git pull --rebase --autostash origin main

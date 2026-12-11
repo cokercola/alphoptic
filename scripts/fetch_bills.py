@@ -40,16 +40,87 @@ Required environment variables (set as GitHub Actions secrets):
 
 import os
 import json
+import time
 import datetime
 import requests
 import anthropic
 
 import re
 
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
 from company_registry import resolve_company
 
-CONGRESS_API_KEY = os.environ["CONGRESS_API_KEY"]
+# .get() rather than [] so offline helpers (recompute_derived_fields.py,
+# fix_* scripts) can import constants from this module without API keys.
+# Anything that actually calls Congress.gov checks for the key itself.
+CONGRESS_API_KEY = os.environ.get("CONGRESS_API_KEY", "")
 CONGRESS_BASE = "https://api.congress.gov/v3"
+PIPELINE_STATE_JSON_PATH = "data/pipeline-state.json"
+
+# --- Per-run budgets -------------------------------------------------
+# Congress.gov allows roughly 5,000 requests/hour per key. A full daily
+# re-check of every tracked bill (18k+ bills x 2-3 calls each) blew far
+# past that, which is what stalled this pipeline in Oct 2026. The run is
+# now INCREMENTAL: it asks Congress.gov which bills changed since the
+# last run (cheap, 250 bills per list call) and only fetches detail for
+# those. These caps bound a single run; anything left over is picked up
+# next run, because the saved watermark only advances past bills that
+# were actually processed.
+MAX_CONGRESS_CALLS_PER_RUN = 4500
+MAX_CLASSIFICATIONS_PER_RUN = 400   # Claude calls - the main cost driver
+LIST_PAGE_SIZE = 250                # Congress.gov's max page size
+FIRST_RUN_LOOKBACK_DAYS = 3         # only used if there's no watermark AND no previous data
+
+
+class CallBudgetExceeded(Exception):
+    """Raised once this run has spent its Congress.gov call budget."""
+
+
+_congress_calls = 0
+# Only the daily incremental run (main()) enforces the call budget; the
+# one-off backfill scripts that import these helpers manage their own pacing.
+_budget_enforced = False
+
+
+def _build_session():
+    """One shared session with automatic retries + backoff for transient
+    failures (timeouts, 429 rate-limits, 5xx). Retry honors Retry-After.
+    Before this, a single 30s read timeout on one summary fetch crashed
+    the whole run (Oct 6 2026 failure)."""
+    s = requests.Session()
+    retry = Retry(
+        total=4, connect=4, read=4, status=4,
+        backoff_factor=2,
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=frozenset(["GET"]),
+        respect_retry_after_header=True,
+        raise_on_status=False,
+    )
+    s.mount("https://", HTTPAdapter(max_retries=retry))
+    return s
+
+
+_session = _build_session()
+
+
+def congress_get(path_or_url, params=None, timeout=45):
+    """GET against Congress.gov with the shared retrying session and the
+    per-run call budget. Raises CallBudgetExceeded when the budget is
+    spent, requests.RequestException on any other failure."""
+    global _congress_calls
+    if not CONGRESS_API_KEY:
+        raise RuntimeError("CONGRESS_API_KEY is not set")
+    if _budget_enforced and _congress_calls >= MAX_CONGRESS_CALLS_PER_RUN:
+        raise CallBudgetExceeded()
+    _congress_calls += 1
+    url = path_or_url if path_or_url.startswith("http") else f"{CONGRESS_BASE}{path_or_url}"
+    merged = {"api_key": CONGRESS_API_KEY, "format": "json"}
+    merged.update(params or {})
+    resp = _session.get(url, params=merged, timeout=timeout)
+    resp.raise_for_status()
+    return resp.json()
 BILLS_JSON_PATH = "data/bills.json"
 STATS_HISTORY_JSON_PATH = "data/stats-history.json"
 STATS_HISTORY_RETENTION_DAYS = 14  # only need last week + a little slack for the dashboard's week-over-week delta
@@ -60,7 +131,9 @@ STATS_HISTORY_RETENTION_DAYS = 14  # only need last week + a little slack for th
 # gets reused if its own schema_version matches this one.
 CLASSIFICATION_SCHEMA_VERSION = 4  # v4: impact_score replaced with a 7-factor weighted rubric (see CLASSIFY_PROMPT); impact_score/market_relevance now computed deterministically by this script, never asked of Claude
 
-client = anthropic.Anthropic()  # reads ANTHROPIC_API_KEY from env
+# Only constructed when a key is present, so offline scripts can import
+# this module. Anything that classifies must run with ANTHROPIC_API_KEY.
+client = anthropic.Anthropic() if os.environ.get("ANTHROPIC_API_KEY") else None
 
 # Reserved for bills you specifically want tracked even though
 # auto-discovery structurally can't find them -- e.g. a genuinely
@@ -81,86 +154,108 @@ AUTO_FETCH_LIMIT = 15
 CURRENT_CONGRESS = 119
 
 
+def _ref_from_list_item(b):
+    return {
+        "congress": b["congress"],
+        "type": b["type"].lower(),
+        "number": int(b["number"]),
+    }
+
+
 def fetch_recent_bill_refs(limit):
     """Pulls the `limit` most recently-updated bills across the current
     Congress, regardless of subject. Returns a list of
     {"congress", "type", "number"} refs in the same shape as
-    WATCHED_BILLS entries."""
-    url = f"{CONGRESS_BASE}/bill/{CURRENT_CONGRESS}"
-    params = {
-        "api_key": CONGRESS_API_KEY,
-        "format": "json",
-        "sort": "updateDate+desc",
-        "limit": limit,
-    }
-    resp = requests.get(url, params=params, timeout=30)
-    resp.raise_for_status()
-    refs = []
-    for b in resp.json().get("bills", []):
-        refs.append({
-            "congress": b["congress"],
-            "type": b["type"].lower(),
-            "number": int(b["number"]),
+    WATCHED_BILLS entries. (Kept for the backfill/one-off scripts; the
+    daily run uses fetch_changed_bill_refs() instead.)"""
+    data = congress_get(f"/bill/{CURRENT_CONGRESS}",
+                        {"sort": "updateDate+desc", "limit": limit})
+    return [_ref_from_list_item(b) for b in data.get("bills", [])]
+
+
+def fetch_changed_bill_refs(since_iso):
+    """Every bill in the current Congress whose Congress.gov updateDate
+    is at/after `since_iso`, oldest change first. Paged at 250 per call,
+    so even a multi-month catch-up is a few dozen calls. Returns a list
+    of (ref, update_date) tuples.
+
+    updateDate moves whenever Congress.gov touches the bill record -
+    new actions, cosponsors, a newly published CRS summary, text, etc.
+    That's exactly the set of bills worth re-checking."""
+    since = since_iso.replace("+00:00", "Z")
+    since = since.split(".")[0].rstrip("Z") + "Z"   # API wants YYYY-MM-DDTHH:MM:SSZ
+    out = []
+    offset = 0
+    while True:
+        data = congress_get(f"/bill/{CURRENT_CONGRESS}", {
+            "fromDateTime": since,
+            "sort": "updateDate+asc",
+            "limit": LIST_PAGE_SIZE,
+            "offset": offset,
         })
-    return refs
+        bills = data.get("bills", [])
+        for b in bills:
+            out.append((_ref_from_list_item(b), b.get("updateDate") or ""))
+        if len(bills) < LIST_PAGE_SIZE:
+            break
+        offset += LIST_PAGE_SIZE
+    # Belt and braces: make sure it really is oldest-first, since the
+    # watermark logic in main() depends on that ordering.
+    out.sort(key=lambda pair: pair[1])
+    return out
 
 
 def fetch_bill(congress, bill_type, number):
-    url = f"{CONGRESS_BASE}/bill/{congress}/{bill_type}/{number}"
-    params = {"api_key": CONGRESS_API_KEY, "format": "json"}
-    resp = requests.get(url, params=params, timeout=30)
-    resp.raise_for_status()
-    return resp.json()["bill"]
+    return congress_get(f"/bill/{congress}/{bill_type}/{number}")["bill"]
 
 
 def fetch_bill_cosponsors(congress, bill_type, number):
     """Congress.gov's bill detail response only includes a cosponsor
     COUNT - the actual names (and bioguideIds, for joining against the
-    lawmakers directory) live on this separate endpoint. Needed for
-    'what bills is person X cosponsoring' style questions, which a
-    count alone can't answer.
+    lawmakers directory) live on this separate endpoint.
 
-    Returns a list of {"name", "bioguide_id"} dicts rather than plain
-    strings, so callers can derive BOTH cosponsor_names (existing field)
-    and cosponsor_ids (new) from one API call instead of two."""
-    url = f"{CONGRESS_BASE}/bill/{congress}/{bill_type}/{number}/cosponsors"
-    params = {"api_key": CONGRESS_API_KEY, "format": "json"}
-    resp = requests.get(url, params=params, timeout=30)
-    resp.raise_for_status()
+    limit=250: the endpoint defaults to 20 per page, which silently
+    truncated cosponsor lists on popular bills before this was set.
+
+    Returns a list of {"name", "bioguide_id"} dicts."""
+    data = congress_get(f"/bill/{congress}/{bill_type}/{number}/cosponsors",
+                        {"limit": 250})
     return [
         {"name": c.get("fullName", "Unknown"), "bioguide_id": c.get("bioguideId")}
-        for c in resp.json().get("cosponsors", [])
+        for c in data.get("cosponsors", [])
     ]
 
 
 def fetch_bill_summary(congress, bill_type, number):
-    url = f"{CONGRESS_BASE}/bill/{congress}/{bill_type}/{number}/summaries"
-    params = {"api_key": CONGRESS_API_KEY, "format": "json"}
-    resp = requests.get(url, params=params, timeout=30)
-    resp.raise_for_status()
-    summaries = resp.json().get("summaries", [])
-    return summaries[0]["text"] if summaries else ""
+    """Latest CRS summary text, or "" if none has been published yet.
+    A bill can have several versions (Introduced, Reported, Passed...);
+    pick the most recent by actionDate/updateDate rather than relying
+    on the API's ordering."""
+    data = congress_get(f"/bill/{congress}/{bill_type}/{number}/summaries")
+    summaries = data.get("summaries", [])
+    if not summaries:
+        return ""
+    latest = max(summaries, key=lambda s: (s.get("actionDate") or "", s.get("updateDate") or ""))
+    return latest.get("text", "")
 
 
-def fetch_bill_cbo_estimate(congress, bill_type, number):
-    """Returns a prompt-ready context sentence if this bill has a CBO cost
-    estimate, otherwise "". Most bills never get one - cboCostEstimates is
-    only populated for bills that have advanced far enough - so this is
-    a small bonus for the Federal Fiscal Impact factor, not something
-    every bill will have. Mirrors fetch_bill_summary's shape: a container
-    field on the base bill response pointing at a sub-resource, same
-    pattern as cosponsors."""
-    url = f"{CONGRESS_BASE}/bill/{congress}/{bill_type}/{number}"
-    params = {"api_key": CONGRESS_API_KEY, "format": "json"}
-    resp = requests.get(url, params=params, timeout=30)
-    resp.raise_for_status()
-    cbo = resp.json().get("bill", {}).get("cboCostEstimates", [])
+def cbo_context_from_bill(bill):
+    """Prompt-ready CBO sentence from an already-fetched bill object, or
+    "". Used to be a separate fetch of the SAME bill endpoint - reading
+    it off the bill we already have saves one API call per classified
+    bill."""
+    cbo = bill.get("cboCostEstimates") or []
     if not cbo:
         return ""
     description = cbo[0].get("description", "")
     if not description:
         return ""
     return f"CBO estimate: {description} Weigh this directly in your fiscal score."
+
+
+def fetch_bill_cbo_estimate(congress, bill_type, number):
+    """Kept for backward compatibility with older one-off scripts."""
+    return cbo_context_from_bill(fetch_bill(congress, bill_type, number))
 
 
 # Fixed taxonomy for community impact categories. This MUST stay a
@@ -508,29 +603,69 @@ def is_on_calendar(latest_action_text):
     return "placed on" in text and "calendar" in text
 
 
+# Phrases are matched against Congress.gov's latestAction text, lowercased.
+# Order of the checks in bill_stage() matters: most-advanced stage first.
+_PASSED_ONE_CHAMBER_PHRASES = (
+    "passed house", "passed senate",
+    "passed/agreed to in house", "passed/agreed to in senate",
+    "on passage passed", "agreed to without amendment", "agreed to with an amendment",
+    # The OTHER chamber logging receipt means the first one passed it.
+    # These were previously caught by the bare "committee" keyword below
+    # (because the text continues "...and referred to the Committee
+    # on X") and showed up as "Committee action" - 437 bills as of
+    # Aug 2026 that had actually passed the House.
+    "received in the senate", "received in the house",
+    "message on senate action sent to the house",
+    "message on house action received in senate",
+    "held at the desk",
+    "resolution agreed to in",
+    # The House logs this right after a successful passage vote.
+    "motion to reconsider laid on the table",
+    "directed the clerk to notify the senate",
+)
+
+_COMMITTEE_ACTION_PHRASES = (
+    "reported", "ordered to be reported", "markup",
+    "hearings held", "hearing held",
+    "committee consideration", "subcommittee consideration",
+    "discharged", "forwarded by subcommittee", "written report",
+    # Calendar placement only happens after a committee reports a bill
+    # (or it's discharged / placed directly by the leadership).
+    "placed on the union calendar", "placed on the house calendar",
+    "placed on senate legislative calendar", "placed on the senate legislative calendar",
+)
+
+
 def bill_stage(latest_action_text):
-    """Buckets a bill into one of five stages based on its latest
-    action text. Order matters here - check more-advanced stages
-    first, since a bill that "became law" will also match "Passed
-    House" if checked in the wrong order (it passed both chambers on
-    its way to becoming law)."""
+    """Buckets a bill into one of six stages based on its latest action
+    text. Most-advanced stages are checked first, since a bill that
+    "became law" also passed both chambers on the way.
+
+    "Committee action" means a committee actually DID something -
+    hearing, markup, reported, discharged. A bill that was merely
+    referred to a committee (which happens to almost every bill the day
+    it's introduced) stays "introduced". Before Dec 2026 any text
+    containing the word "committee" counted, which put ~15,000 freshly
+    referred bills in the committee bucket and made it meaningless."""
     text = (latest_action_text or "").lower()
 
-    if "vetoed" in text or "failed" in text or "rejected" in text:
+    if "vetoed" in text or "failed of passage" in text or "failed passage" in text \
+            or "failed by" in text or "rejected" in text or "indefinitely postponed" in text:
         return "failed_vetoed"
-    if "became public law" in text or "signed by president" in text:
+    if "became public law" in text or "became private law" in text or "signed by president" in text:
         return "became_law"
-    if "presented to president" in text or "enrolled" in text:
+    if "presented to president" in text or "enrolled" in text or "cleared for white house" in text \
+            or "resolving differences" in text:
         return "passed_both"
-    if "passed house" in text or "passed senate" in text or "passed/agreed to in senate" in text or "passed/agreed to in house" in text:
+    if any(p in text for p in _PASSED_ONE_CHAMBER_PHRASES):
         return "passed_one_chamber"
-    if "reported" in text or "committee" in text or "markup" in text or "ordered to be reported" in text:
+    if any(p in text for p in _COMMITTEE_ACTION_PHRASES):
         return "committee"
     return "introduced"
 
 
 STAGE_LABELS = {
-    "introduced": "Introduced",
+    "introduced": "Introduced / referred",
     "committee": "Committee action",
     "passed_one_chamber": "Passed one chamber",
     "passed_both": "Passed both chambers",
@@ -546,11 +681,8 @@ def fetch_total_bill_count():
     never advance past introduced, so this total is a reasonable stand-in
     for 'how many are sitting at introduced' even though a small number
     of them have moved further."""
-    url = f"{CONGRESS_BASE}/bill/{CURRENT_CONGRESS}"
-    params = {"api_key": CONGRESS_API_KEY, "format": "json", "limit": 1}
-    resp = requests.get(url, params=params, timeout=30)
-    resp.raise_for_status()
-    return resp.json().get("pagination", {}).get("count")
+    data = congress_get(f"/bill/{CURRENT_CONGRESS}", {"limit": 1})
+    return data.get("pagination", {}).get("count")
 
 
 def derive_community_category(policy_area_name, title=None):
@@ -653,17 +785,12 @@ def find_community_candidate_refs(existing_bill_ids, bill_cache):
     return found
 
 
-def passage_probability(bill, stage):
+def passage_probability_from_count(stage, cosponsor_count):
     # Derived from the SAME stage bucketing as bill_stage(), so the
-    # displayed stage and the passage odds can never disagree with each
-    # other. (Previously this had its own separate keyword-matching
-    # logic that used a different phrase for "became law" than
-    # bill_stage() does, so a bill like "Became Public Law No: 119-86"
-    # would show the correct stage but the wrong odds - fixed by having
-    # one source of truth instead of two.)
+    # displayed stage and the passage odds can never disagree.
     stage_base = {
-        "introduced": 15,
-        "committee": 30,
+        "introduced": 10,
+        "committee": 35,
         "passed_one_chamber": 65,
         "passed_both": 90,
         "became_law": 100,
@@ -673,11 +800,14 @@ def passage_probability(bill, stage):
         return 100
     if stage == "failed_vetoed":
         return 2
-
-    cosponsors = bill.get("cosponsors", {}).get("count", 0)
     base = stage_base.get(stage, 25)
-    bump = min(cosponsors // 5, 20)
+    bump = min((cosponsor_count or 0) // 5, 20)
     return min(base + bump, 97)
+
+
+def passage_probability(bill, stage):
+    """Wrapper kept for callers that have a raw Congress.gov bill object."""
+    return passage_probability_from_count(stage, bill.get("cosponsors", {}).get("count", 0))
 
 
 BILL_ID_RE = re.compile(r"^([A-Z]+)(\d+)$")
@@ -719,6 +849,7 @@ def load_previous_signals():
 # drift out of sync with each other.
 BILLS_INDEX_JSON_PATH = "data/bills-index.json"
 COMPANIES_JSON_PATH = "data/companies.json"
+COMPANY_SEARCH_JSON_PATH = "data/company-search.json"
 BILLS_CHUNKS_DIR = "data/bills-chunks"
 NUM_BILL_CHUNKS = 40
 
@@ -732,13 +863,13 @@ def bill_chunk_index(bill_id, num_chunks=NUM_BILL_CHUNKS):
     return sum(ord(c) for c in bill_id) % num_chunks
 
 
-def write_bill_chunks(signals):
+def write_bill_chunks(signals, updated_at=None):
     """Partitions full bill detail into a fixed number of chunk files so
     the bill detail page can fetch ~1/40th of the archive instead of all
     23MB+ just to show one bill. Full signal dicts (every field) go in
     here, unlike the slim exports above - the detail page needs
     everything (summary, companies, cosponsor_names, etc.)."""
-    updated_at = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    updated_at = updated_at or utc_now_iso()
     os.makedirs(BILLS_CHUNKS_DIR, exist_ok=True)
 
     chunks = [{} for _ in range(NUM_BILL_CHUNKS)]
@@ -757,7 +888,7 @@ def write_bill_chunks(signals):
 BILLS_LOOKUP_JSON_PATH = "data/bills-lookup.json"
 
 
-def write_bills_lookup(signals):
+def write_bills_lookup(signals, updated_at=None):
     """A much smaller companion to bills-index.json, carrying only what
     a page needs to resolve a bare bill_id into something displayable
     (title/stage/date) without loading every other field on every bill.
@@ -770,7 +901,7 @@ def write_bills_lookup(signals):
     bills-index.json. Small tradeoff: any future consumer has to know
     the array's field order (see the comment below) rather than reading
     self-describing keys."""
-    updated_at = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    updated_at = updated_at or utc_now_iso()
     # Array order: [title, stage, last_action_date]
     lookup = {
         s.get("bill_id"): [s.get("title"), s.get("stage"), s.get("last_action_date")]
@@ -818,8 +949,8 @@ def update_stats_history(summary):
     return week_ago_entry
 
 
-def write_slim_data_files(signals, summary=None):
-    updated_at = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+def write_slim_data_files(signals, summary=None, updated_at=None):
+    updated_at = updated_at or utc_now_iso()
 
     index_rows = [
         {
@@ -839,7 +970,13 @@ def write_slim_data_files(signals, summary=None):
             "passage_probability": s.get("passage_probability"),
             "sponsor": s.get("sponsor"),
             "community_category": s.get("community_category"),
+            "community_category_label": s.get("community_category_label"),
             "last_action_date": s.get("last_action_date"),
+            # For the Signals page, which used to load the full 35MB
+            # bills.json just to show these two fields.
+            "confidence": s.get("confidence"),
+            "tickers": [c.get("ticker") for c in (s.get("companies") or [])
+                        if isinstance(c, dict) and c.get("ticker")],
         }
         for s in signals
     ]
@@ -875,264 +1012,348 @@ def write_slim_data_files(signals, summary=None):
     with open(COMPANIES_JSON_PATH, "w") as f:
         json.dump({"updated_at": updated_at, "companies": company_rows}, f, separators=(",", ":"))
 
+    # Tiny ticker list for the header search box: [ticker, name, bill_count].
+    # companies.json is 5MB+; search only needs one row per company.
+    by_ticker = {}
+    for row in company_rows:
+        tk = row.get("ticker")
+        if not tk:
+            continue
+        entry = by_ticker.setdefault(tk, [tk, row.get("name") or "", 0])
+        entry[2] += 1
+    with open(COMPANY_SEARCH_JSON_PATH, "w") as f:
+        json.dump({"updated_at": updated_at,
+                   "companies": sorted(by_ticker.values(), key=lambda r: -r[2])},
+                  f, separators=(",", ":"))
+
     print(f"Wrote {BILLS_INDEX_JSON_PATH} ({len(index_rows)} rows) and "
           f"{COMPANIES_JSON_PATH} ({len(company_rows)} rows).")
 
 
-def main():
-    previous_by_id = load_previous_signals()
+def load_pipeline_state():
+    try:
+        with open(PIPELINE_STATE_JSON_PATH) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
 
-    # Combine hand-picked + auto-discovered, de-duplicated by bill_id.
-    all_refs = {}
-    for ref in WATCHED_BILLS:
-        bill_id = f"{ref['type'].upper()}{ref['number']}"
-        all_refs[bill_id] = ref
+
+def save_pipeline_state(state):
+    os.makedirs("data", exist_ok=True)
+    with open(PIPELINE_STATE_JSON_PATH, "w") as f:
+        json.dump(state, f, indent=2)
+
+
+def utc_now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def apply_derived_fields(signal):
+    """Fields computed deterministically from data already on the
+    record. Re-applied to EVERY tracked bill on every run (cheap, no API
+    calls), so a logic change here - like the Dec 2026 stage fix -
+    reaches all 18k bills immediately instead of only the ones that
+    happen to change."""
+    status = signal.get("status") or ""
+    stage = bill_stage(status)
+    signal["stage"] = stage
+    signal["on_calendar"] = is_on_calendar(status)
+    signal["passage_probability"] = passage_probability_from_count(stage, signal.get("cosponsors", 0))
+    cat = signal.get("community_category") or "none"
+    signal["community_category_label"] = COMMUNITY_CATEGORY_LABELS.get(cat, "None")
+    signal.setdefault("next_event", "TBD")
+    return signal
+
+
+REQUIRED_CACHE_FIELDS = (
+    "industry", "secondary_industries", "direction", "confidence",
+    "summary", "impact_breakdown", "impact_rationale", "companies",
+    "has_summary", "market_relevance",
+)
+
+
+def cache_is_usable(cached):
+    return bool(cached
+                and cached.get("schema_version") == CLASSIFICATION_SCHEMA_VERSION
+                and all(field in cached for field in REQUIRED_CACHE_FIELDS))
+
+
+class NeedsClassificationBudget(Exception):
+    """This bill needs a Claude call but the run's classification budget is spent."""
+
+
+def process_bill(bill_id, ref, cached, budget):
+    """Fetches one changed bill and returns its new signal record.
+
+    Claude is only called when something meaningful changed:
+      - the bill is new, or its cached record is incomplete / older schema
+      - its latest action (status) changed
+      - it was WATCH (no CRS summary) and a summary has now been published
+    Unlike the old daily run, WATCH bills are NOT reclassified just for
+    being WATCH - that alone was ~7,500 Claude calls a day."""
+    bill = fetch_bill(ref["congress"], ref["type"], ref["number"])
+    title = bill.get("title", "")
+    status = bill.get("latestAction", {}).get("text", "")
+    status_date = bill.get("latestAction", {}).get("actionDate", "")
 
     try:
-        for ref in fetch_recent_bill_refs(AUTO_FETCH_LIMIT):
-            bill_id = f"{ref['type'].upper()}{ref['number']}"
-            all_refs.setdefault(bill_id, ref)
-    except requests.HTTPError as e:
-        print(f"WARNING: auto-fetch of recent bills failed ({e}); "
-              f"continuing with WATCHED_BILLS only.")
+        cosponsors = fetch_bill_cosponsors(ref["congress"], ref["type"], ref["number"])
+    except CallBudgetExceeded:
+        raise
+    except requests.exceptions.RequestException as e:
+        print(f"WARNING: cosponsor fetch failed for {bill_id} ({e}); keeping previous list.")
+        cosponsors = None
 
-    # Add back every bill tracked in a previous run, so coverage is
-    # CUMULATIVE - once a bill is discovered (via WATCHED_BILLS,
-    # auto-fetch, or the community scan), it stays tracked and keeps
-    # getting checked for status changes going forward, rather than
-    # silently disappearing from output the day it's no longer among
-    # the most-recently-updated bills. Without this, a bill discovered
-    # a month ago that hasn't moved since would vanish from bills.json
-    # entirely - which breaks any AI feature or user expectation that
-    # "once tracked, always queryable."
-    carried_forward = 0
-    for bill_id, prev_signal in previous_by_id.items():
-        if bill_id in all_refs:
-            continue
-        ref = ref_from_previous_signal(prev_signal)
-        if ref:
-            all_refs[bill_id] = ref
-            carried_forward += 1
-    if carried_forward:
-        print(f"Carried forward {carried_forward} previously-tracked bills not in this run's auto-fetch window.")
+    summary_text = None
+    if not cache_is_usable(cached) or cached.get("status") != status:
+        need_classify = True
+    elif cached.get("market_relevance") == "WATCH":
+        summary_text = fetch_bill_summary(ref["congress"], ref["type"], ref["number"])
+        need_classify = bool(summary_text)
+    else:
+        need_classify = False
 
-    # Separate discovery pass: scans a wider batch of recent bills
-    # specifically looking for community-relevant ones (by official
-    # policyArea) that aren't already in the industry/stock-focused
-    # pool above. bill_cache holds full bill objects fetched during
-    # the scan so we don't re-fetch them in the main loop below.
-    bill_cache = {}
-    community_refs = find_community_candidate_refs(set(all_refs.keys()), bill_cache)
-    all_refs.update(community_refs)
-    if community_refs:
-        print(f"Found {len(community_refs)} new community-relevant bills via policyArea scan: "
-              f"{', '.join(community_refs.keys())}")
+    if need_classify:
+        if budget["classified"] >= MAX_CLASSIFICATIONS_PER_RUN:
+            raise NeedsClassificationBudget()
+        if summary_text is None:
+            summary_text = fetch_bill_summary(ref["congress"], ref["type"], ref["number"])
+        classification = classify(title, status, summary_text, cbo_context_from_bill(bill), bill_id=bill_id)
+        classification["companies"] = resolve_companies(classification["companies"])
+        has_summary = bool(summary_text)
+        impact_score, market_relevance = compute_impact_score_and_relevance(
+            classification["impact_breakdown"], has_summary)
+        classification["has_summary"] = has_summary
+        classification["market_relevance"] = market_relevance
+        budget["classified"] += 1
+        failed = classification.get("_classification_failed", False)
+        schema_version = None if failed else CLASSIFICATION_SCHEMA_VERSION
+        if failed:
+            budget["retry"][bill_id] = ref
+    else:
+        classification = {field: cached[field] for field in REQUIRED_CACHE_FIELDS}
+        impact_score = cached["impact_score"]
+        schema_version = cached.get("schema_version")
+        budget["reused"] += 1
 
-    signals = []
-    reused = 0
-    classified = 0
-
-    for bill_id, ref in all_refs.items():
-        try:
-            bill = bill_cache.get(bill_id) or fetch_bill(ref["congress"], ref["type"], ref["number"])
-        except requests.exceptions.RequestException as e:
-            print(f"WARNING: bill fetch failed for {bill_id} ({e}); skipping this bill this run.")
-            continue
-        title = bill.get("title", "")
-        status = bill.get("latestAction", {}).get("text", "")
-        status_date = bill.get("latestAction", {}).get("actionDate", "")
-
-        try:
-            cosponsors = fetch_bill_cosponsors(ref["congress"], ref["type"], ref["number"])
-        except requests.exceptions.RequestException as e:
-            print(f"WARNING: cosponsor fetch failed for {bill_id} ({e}); leaving list empty this run.")
-            cosponsors = []
+    if cosponsors is None:
+        cosponsor_names = (cached or {}).get("cosponsor_names", [])
+        cosponsor_ids = (cached or {}).get("cosponsor_ids", [])
+    else:
         cosponsor_names = [c["name"] for c in cosponsors]
         cosponsor_ids = [c.get("bioguide_id") for c in cosponsors]
 
-        cached = previous_by_id.get(bill_id)
-        # Cache is reused only if: status is unchanged, schema_version
-        # matches, every field we're about to read is actually present
-        # (guards against malformed records from e.g. a backfill run
-        # that stamped a valid schema_version onto an incomplete
-        # classification), AND the cached record isn't a WATCH bill.
-        # That last condition is deliberate: a WATCH bill has no
-        # Congress.gov summary yet, and its status text can easily stay
-        # unchanged ("Referred to the Committee on X") for months even
-        # after a real summary finally gets published. Without this,
-        # WATCH bills would never get reclassified once cached, no
-        # matter how much new information becomes available - so they
-        # always get a fresh summary fetch + reclassification, on every
-        # run, until they graduate out of WATCH.
-        REQUIRED_CACHE_FIELDS = (
-            "industry", "secondary_industries", "direction", "confidence",
-            "summary", "impact_breakdown", "impact_rationale", "companies",
-            "has_summary", "market_relevance",
-        )
-        if (cached and cached.get("status") == status
-                and cached.get("schema_version") == CLASSIFICATION_SCHEMA_VERSION
-                and cached.get("market_relevance") != "WATCH"
-                and all(field in cached for field in REQUIRED_CACHE_FIELDS)):
-            # Nothing has changed since last run - reuse the existing
-            # classification instead of calling Claude again.
-            classification = {field: cached[field] for field in REQUIRED_CACHE_FIELDS}
-            impact_score = cached["impact_score"]
-            reused += 1
-        else:
-            summary_text = fetch_bill_summary(ref["congress"], ref["type"], ref["number"])
-            try:
-                cbo_context = fetch_bill_cbo_estimate(ref["congress"], ref["type"], ref["number"])
-            except requests.exceptions.RequestException as e:
-                print(f"WARNING: CBO estimate fetch failed for {bill_id} ({e}); continuing without it.")
-                cbo_context = ""
-            classification = classify(title, status, summary_text, cbo_context, bill_id=bill_id)
-            classification["companies"] = resolve_companies(classification["companies"])
-            has_summary = bool(summary_text)
-            impact_score, market_relevance = compute_impact_score_and_relevance(
-                classification["impact_breakdown"], has_summary)
-            classification["has_summary"] = has_summary
-            classification["market_relevance"] = market_relevance
-            classified += 1
+    community_category = derive_community_category(bill.get("policyArea", {}).get("name"), title)
+    sponsor = (bill.get("sponsors") or [{}])[0]
 
-        stage = bill_stage(status)
-        on_calendar = is_on_calendar(status)
-        # Deterministic, not from Claude - derived fresh from this
-        # bill's live policyArea every run, regardless of whether the
-        # rest of the classification came from cache.
-        community_category = derive_community_category(bill.get("policyArea", {}).get("name"), title)
+    record = {
+        "bill_id": bill_id,
+        "congress": ref["congress"],
+        "title": title,
+        "industry": classification["industry"],
+        "secondary_industries": classification["secondary_industries"],
+        "direction": classification["direction"],
+        "impact_score": impact_score,
+        "impact_breakdown": classification["impact_breakdown"],
+        "impact_rationale": classification["impact_rationale"],
+        "has_summary": classification["has_summary"],
+        "market_relevance": classification["market_relevance"],
+        "confidence": classification["confidence"],
+        "status": status,
+        "schema_version": schema_version,
+        "community_category": community_category,
+        "sponsor": sponsor.get("fullName", "Unknown"),
+        "sponsor_bioguide_id": sponsor.get("bioguideId"),
+        "cosponsors": bill.get("cosponsors", {}).get("count", 0),
+        "cosponsor_names": cosponsor_names,
+        "cosponsor_ids": cosponsor_ids,
+        "last_action": status,
+        "last_action_date": status_date,
+        "next_event": (cached or {}).get("next_event", "TBD"),
+        "summary": classification["summary"],
+        "companies": classification["companies"],
+    }
+    return apply_derived_fields(record)
 
-        # If this run's classification failed and fell back to the
-        # placeholder, don't stamp a valid schema_version - that keeps
-        # next run's cache check from treating this as "already
-        # classified," so it automatically retries instead of staying
-        # broken forever.
-        failed_this_run = classification.get("_classification_failed", False)
-        record_schema_version = None if failed_this_run else CLASSIFICATION_SCHEMA_VERSION
 
-        signals.append({
-            "bill_id": bill_id,
-            "congress": ref["congress"],
-            "title": title,
-            "industry": classification["industry"],
-            "secondary_industries": classification["secondary_industries"],
-            "direction": classification["direction"],
-            "passage_probability": passage_probability(bill, stage),
-            "impact_score": impact_score,
-            "impact_breakdown": classification["impact_breakdown"],
-            "impact_rationale": classification["impact_rationale"],
-            "has_summary": classification["has_summary"],
-            "market_relevance": classification["market_relevance"],
-            "confidence": classification["confidence"],
-            "status": status,
-            "stage": stage,
-            "on_calendar": on_calendar,
-            "schema_version": record_schema_version,
-            "community_category": community_category,
-            "community_category_label": COMMUNITY_CATEGORY_LABELS.get(community_category, "None"),
-            "sponsor": bill.get("sponsors", [{}])[0].get("fullName", "Unknown"),
-            "sponsor_bioguide_id": bill.get("sponsors", [{}])[0].get("bioguideId"),
-            "cosponsors": bill.get("cosponsors", {}).get("count", 0),
-            "cosponsor_names": cosponsor_names,
-            "cosponsor_ids": cosponsor_ids,
-            "last_action": status,
-            "last_action_date": status_date,
-            "next_event": "TBD",
-            "summary": classification["summary"],
-            "companies": classification["companies"],
-        })
-
-    try:
-        total_bills_this_congress = fetch_total_bill_count()
-    except requests.HTTPError as e:
-        print(f"WARNING: couldn't fetch total bill count ({e}); omitting from output.")
-        total_bills_this_congress = None
-
+def build_summary(signals, classified_this_run, total_bills_this_congress, week_ago):
     stage_counts = {stage: 0 for stage in STAGE_LABELS}
     for s in signals:
         stage_counts[s["stage"]] = stage_counts.get(s["stage"], 0) + 1
 
     community_counts = {cat: 0 for cat in COMMUNITY_CATEGORIES}
     for s in signals:
-        cat = s["community_category"]
+        cat = s.get("community_category")
         if cat in community_counts:
             community_counts[cat] += 1
 
     summary_core = {
         "bills_tracked": len(signals),
-        # Counts market_relevance == "HIGH", not just impact_score >= 70 -
-        # a bill only counts here if it's ALSO backed by a real published
-        # summary. A WATCH bill that happens to score 70+ on thin/no data
-        # doesn't count until it has real information behind it. See
-        # compute_impact_score_and_relevance() for the full logic.
-        "high_impact": sum(1 for s in signals if s["market_relevance"] == "HIGH"),
-        "watch_list": sum(1 for s in signals if s["market_relevance"] == "WATCH"),
-        "industries_affected": len({s["industry"] for s in signals}),
+        # HIGH requires a real published summary too - see
+        # compute_impact_score_and_relevance().
+        "high_impact": sum(1 for s in signals if s.get("market_relevance") == "HIGH"),
+        "watch_list": sum(1 for s in signals if s.get("market_relevance") == "WATCH"),
+        "industries_affected": len({s.get("industry") for s in signals}),
     }
-    # week_ago is None until stats-history.json has 7+ days of entries
-    # (i.e. the first week after this was added) -- deltas fall back to
-    # None in that case, and the frontend should render no delta pill
-    # rather than a misleading "+N" against a day that doesn't exist yet.
-    week_ago = update_stats_history(summary_core)
-    week_over_week_deltas = {
-        "bills_tracked": (summary_core["bills_tracked"] - week_ago["bills_tracked"]) if week_ago else None,
-        "high_impact": (summary_core["high_impact"] - week_ago["high_impact"]) if week_ago else None,
-        "industries_affected": (summary_core["industries_affected"] - week_ago["industries_affected"]) if week_ago else None,
-        # .get() rather than direct indexing - a week_ago entry recorded
-        # before this field existed won't have "watch_list" at all.
-        "watch_list": (summary_core["watch_list"] - week_ago["watch_list"])
-                      if week_ago and "watch_list" in week_ago else None,
+    if week_ago is None:
+        week_ago = update_stats_history(summary_core)
+    week_over_week = {
+        k: (summary_core[k] - week_ago[k]) if week_ago and k in week_ago else None
+        for k in ("bills_tracked", "high_impact", "industries_affected", "watch_list")
     }
 
-    output = {
-        "updated_at": datetime.datetime.utcnow().isoformat() + "Z",
-        "summary": {
-            **summary_core,
-            # kept for backward compatibility -- classified bills this
-            # run, an internal pipeline metric, NOT the same thing as
-            # industry-level legislative signals in signals.json. The
-            # dashboard's "Industries flagged" stat now reads from
-            # signals.json instead; this key is left here in case
-            # anything else still depends on it.
-            "new_signals_today": classified,
-            "week_over_week": week_over_week_deltas,
-            "total_bills_this_congress": total_bills_this_congress,
-            "stage_breakdown": [
-                {
-                    "stage": stage,
-                    "label": STAGE_LABELS[stage],
-                    "count": stage_counts[stage],
-                    # Only "introduced" is a sample of a much larger
-                    # population - every later stage is small enough
-                    # that what we track IS the full picture.
-                    "full_coverage": stage != "introduced",
-                }
-                for stage in STAGE_LABELS
-            ],
-            # Every category always appears here, even with count 0 -
-            # the Community page needs the full fixed list so it can
-            # show "no bills tracked yet" for categories that are
-            # currently empty, rather than hiding them entirely.
-            "community_categories": [
-                {
-                    "category": cat,
-                    "label": COMMUNITY_CATEGORY_LABELS[cat],
-                    "count": community_counts[cat],
-                }
-                for cat in COMMUNITY_CATEGORIES
-            ],
-        },
-        "signals": signals,
+    # Small preview for the dashboard's Watchlist panel, so the homepage
+    # doesn't need the full 35MB bills.json just to show six tickers.
+    preview, seen = [], set()
+    ranked = sorted(signals, key=lambda s: (s.get("impact_score") or 0), reverse=True)
+    for s in ranked:
+        for c in s.get("companies") or []:
+            if not isinstance(c, dict) or not c.get("ticker") or c["ticker"] in seen:
+                continue
+            seen.add(c["ticker"])
+            preview.append({"ticker": c["ticker"], "name": c.get("name"),
+                            "effect": c.get("effect"), "exposure": c.get("exposure"),
+                            "industry": s.get("industry")})
+        if len(preview) >= 6:
+            break
+
+    return {
+        **summary_core,
+        "new_signals_today": classified_this_run,
+        "week_over_week": week_over_week,
+        "total_bills_this_congress": total_bills_this_congress,
+        "stage_breakdown": [
+            {
+                "stage": stage,
+                "label": STAGE_LABELS[stage],
+                "count": stage_counts.get(stage, 0),
+                # Only "introduced" is a sample of a larger population.
+                "full_coverage": stage != "introduced",
+            }
+            for stage in STAGE_LABELS
+        ],
+        "community_categories": [
+            {"category": cat, "label": COMMUNITY_CATEGORY_LABELS[cat], "count": community_counts[cat]}
+            for cat in COMMUNITY_CATEGORIES
+        ],
+        "watchlist_preview": preview,
     }
 
+
+def write_all_outputs(signals, summary, updated_at):
+    output = {"updated_at": updated_at, "summary": summary, "signals": signals}
     os.makedirs("data", exist_ok=True)
     with open(BILLS_JSON_PATH, "w") as f:
         json.dump(output, f, indent=2)
-    write_slim_data_files(signals, summary=output["summary"])
-    write_bill_chunks(signals)
-    write_bills_lookup(signals)
+    write_slim_data_files(signals, summary=summary, updated_at=updated_at)
+    write_bill_chunks(signals, updated_at=updated_at)
+    write_bills_lookup(signals, updated_at=updated_at)
 
-    print(f"Wrote {len(signals)} signals to {BILLS_JSON_PATH} "
-          f"({classified} newly classified, {reused} reused from cache)")
+
+def main():
+    global _budget_enforced
+    _budget_enforced = True
+    run_started = utc_now_iso()
+    previous_by_id = load_previous_signals()
+    state = load_pipeline_state()
+
+    # Where to resume: the saved watermark, else the existing data's
+    # timestamp (first run after this rewrite - catches up from Aug 22
+    # 2026), else a short lookback for a brand-new install.
+    since = state.get("watermark")
+    if not since and os.path.exists(BILLS_JSON_PATH):
+        with open(BILLS_JSON_PATH) as f:
+            since = json.load(f).get("updated_at")
+    if not since:
+        since = (datetime.datetime.now(datetime.timezone.utc)
+                 - datetime.timedelta(days=FIRST_RUN_LOOKBACK_DAYS)).isoformat()
+    print(f"Checking for bills updated since {since}")
+
+    changed = fetch_changed_bill_refs(since)
+    print(f"Congress.gov reports {len(changed)} bills changed since then.")
+
+    # Queue: earlier failures first, then hand-picked bills, then changes.
+    queue, queued = [], set()
+
+    def enqueue(bill_id, ref, update_date):
+        if bill_id not in queued:
+            queued.add(bill_id)
+            queue.append((bill_id, ref, update_date))
+
+    for item in state.get("retry", []):
+        if item.get("bill_id") and item.get("type") and item.get("number"):
+            enqueue(item["bill_id"], {"congress": item.get("congress", CURRENT_CONGRESS),
+                                      "type": item["type"], "number": int(item["number"])}, None)
+    for ref in WATCHED_BILLS:
+        enqueue(f"{ref['type'].upper()}{ref['number']}", ref, None)
+    for ref, update_date in changed:
+        enqueue(f"{ref['type'].upper()}{ref['number']}", ref, update_date)
+
+    budget = {"classified": 0, "reused": 0, "retry": {}}
+    updated = {}
+    stopped_reason = None
+    new_watermark = run_started
+    leftover_retries = {}
+
+    for i, (bill_id, ref, update_date) in enumerate(queue):
+        try:
+            updated[bill_id] = process_bill(bill_id, ref, previous_by_id.get(bill_id), budget)
+        except (CallBudgetExceeded, NeedsClassificationBudget) as e:
+            stopped_reason = ("Congress.gov call budget" if isinstance(e, CallBudgetExceeded)
+                              else "classification budget")
+            # Resume from the first unprocessed CHANGED bill next run.
+            # Unprocessed retry/watched entries go back on the retry list.
+            rest = queue[i:]
+            leftover_retries.update({b: r for b, r, u in rest if u is None})
+            first_changed = next((u for _, _, u in rest if u), None)
+            new_watermark = first_changed or run_started
+            break
+        except requests.exceptions.RequestException as e:
+            print(f"WARNING: fetch failed for {bill_id} ({e}); will retry next run.")
+            budget["retry"][bill_id] = ref
+        except Exception as e:  # never let one bad bill kill the run
+            print(f"WARNING: unexpected error on {bill_id} ({type(e).__name__}: {e}); will retry next run.")
+            budget["retry"][bill_id] = ref
+
+    if stopped_reason:
+        print(f"Stopped early: hit the {stopped_reason}. "
+              f"{len(queue) - len(updated)} bills left for the next run.")
+
+    merged = dict(previous_by_id)
+    merged.update(updated)
+    signals = [apply_derived_fields(s) for s in merged.values()]
+
+    try:
+        total_bills_this_congress = fetch_total_bill_count()
+    except (requests.exceptions.RequestException, CallBudgetExceeded) as e:
+        print(f"WARNING: couldn't fetch total bill count ({e}); omitting from output.")
+        total_bills_this_congress = None
+
+    summary = build_summary(signals, budget["classified"], total_bills_this_congress, None)
+    updated_at = utc_now_iso()
+    write_all_outputs(signals, summary, updated_at)
+
+    save_pipeline_state({
+        "watermark": new_watermark,
+        "retry": [
+            {"bill_id": b, "congress": r["congress"], "type": r["type"], "number": r["number"]}
+            for b, r in sorted({**leftover_retries, **budget["retry"]}.items())
+        ],
+        "last_run": {
+            "finished_at": updated_at,
+            "changed_reported": len(changed),
+            "processed": len(updated),
+            "classified": budget["classified"],
+            "reused": budget["reused"],
+            "congress_calls": _congress_calls,
+            "caught_up": stopped_reason is None,
+            "stopped_reason": stopped_reason,
+        },
+    })
+
+    print(f"Wrote {len(signals)} signals ({len(updated)} refreshed, "
+          f"{budget['classified']} newly classified, {budget['reused']} reused, "
+          f"{_congress_calls} Congress.gov calls). Caught up: {stopped_reason is None}.")
 
 
 if __name__ == "__main__":

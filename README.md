@@ -16,6 +16,21 @@ no server.
 - `.github/workflows/update-bills.yml` — runs the script twice daily and
   commits the refreshed data automatically.
 
+## Daily bill refresh (incremental)
+
+`scripts/fetch_bills.py` no longer re-checks every tracked bill each run.
+It asks Congress.gov which bills changed since the last run
+(`data/pipeline-state.json` holds the watermark and a retry list) and
+only fetches and reclassifies those. Claude is only called when a bill
+is new, its latest action changed, or a WATCH bill finally got a CRS
+summary. Each run is capped by `MAX_CONGRESS_CALLS_PER_RUN` and
+`MAX_CLASSIFICATIONS_PER_RUN`; if it hits a cap it stops cleanly and the
+next run picks up where it left off.
+
+After changing stage or other derived-field logic, run
+`python scripts/recompute_derived_fields.py` (no API keys needed) to
+apply it to every tracked bill immediately.
+
 ## Setup
 
 1. **Create the repo and enable Pages**
@@ -64,4 +79,5 @@ no server.
 - No price-movement backtesting yet - that's the piece that actually
   proves the signal is worth anything, and it needs a market-data source
   wired in separately.
-- Search bar in the header is visual only - not wired up to anything yet.
+- (Done Dec 2026) Header search now works: bills by number or title,
+  lawmakers, and companies/tickers, all client-side.
