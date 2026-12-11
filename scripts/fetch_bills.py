@@ -69,7 +69,7 @@ PIPELINE_STATE_JSON_PATH = "data/pipeline-state.json"
 # next run, because the saved watermark only advances past bills that
 # were actually processed.
 MAX_CONGRESS_CALLS_PER_RUN = 4500
-MAX_CLASSIFICATIONS_PER_RUN = 400   # Claude calls - the main cost driver
+MAX_CLASSIFICATIONS_PER_RUN = 150   # Claude calls - the main cost driver (~1 cent each before caching)
 LIST_PAGE_SIZE = 250                # Congress.gov's max page size
 FIRST_RUN_LOOKBACK_DAYS = 3         # only used if there's no watermark AND no previous data
 
@@ -444,6 +444,40 @@ Status: {status}
 Summary: {summary}
 """
 
+# --- Prompt caching ---------------------------------------------------
+# Everything in CLASSIFY_PROMPT above the "Bill title:" line is identical
+# for every bill (~1,800 tokens: schema + scoring rubric). Sending it as a
+# cached system block means repeat calls in a run pay the cache-read rate
+# (10% of normal input price) for it, instead of full price every time.
+# Only the bill's own title/status/summary/CBO line go in the user turn.
+# Derived from CLASSIFY_PROMPT (still used as-is by the backfill script)
+# so the two wordings can't drift apart.
+_CLASSIFY_STATIC, _ = CLASSIFY_PROMPT.split("Bill title: {title}", 1)
+CLASSIFY_SYSTEM = _CLASSIFY_STATIC.replace(
+    "{cbo_context}",
+    "If a CBO estimate is given with the bill below, weigh it directly in "
+    "your fiscal score.",
+).format(industry_list=", ".join(f'"{i}"' for i in INDUSTRY_TAXONOMY)).rstrip()
+
+CLASSIFY_USER = """Bill title: {title}
+Status: {status}
+Summary: {summary}
+{cbo_context}"""
+
+# Very long CRS summaries (omnibus bills) can run 10k+ tokens. The rubric
+# only needs the gist; the opening of a CRS summary carries it.
+MAX_SUMMARY_CHARS = 15000
+
+CLASSIFY_MODEL = "claude-sonnet-4-6"
+# USD per 1M tokens, for the cost estimate printed at the end of each run.
+_PRICE = {"input": 3.00, "output": 15.00, "cache_write": 3.75, "cache_read": 0.30}
+usage_totals = {"input": 0, "output": 0, "cache_write": 0, "cache_read": 0, "calls": 0}
+
+
+def estimated_cost_usd():
+    return round(sum(usage_totals[k] * _PRICE[k] for k in _PRICE) / 1_000_000, 4)
+
+
 # Any factor total is capped by these maxes - used to validate Claude's
 # response and to compute market_relevance bands consistently with the
 # dashboard's "High impact bills" stat and the Bills page filter.
@@ -515,18 +549,34 @@ CLASSIFY_REQUIRED_KEYS = (
 
 
 def classify(title, status, summary, cbo_context="", bill_id="unknown"):
+    if client is None:
+        raise RuntimeError("ANTHROPIC_API_KEY is not set")
+    summary = (summary or "").strip()
+    if len(summary) > MAX_SUMMARY_CHARS:
+        summary = summary[:MAX_SUMMARY_CHARS] + " [summary truncated]"
     message = client.messages.create(
-        model="claude-sonnet-4-6",
-        max_tokens=700,  # was 600 - impact_breakdown + impact_rationale + secondary_industries need more room than a single impact_score integer did
+        model=CLASSIFY_MODEL,
+        max_tokens=700,  # impact_breakdown + impact_rationale + secondary_industries need the room
+        system=[{
+            "type": "text",
+            "text": CLASSIFY_SYSTEM,
+            "cache_control": {"type": "ephemeral"},
+        }],
         messages=[{
             "role": "user",
-            "content": CLASSIFY_PROMPT.format(
+            "content": CLASSIFY_USER.format(
                 title=title, status=status, summary=summary or "No summary available.",
                 cbo_context=cbo_context,
-                industry_list=", ".join(f'"{i}"' for i in INDUSTRY_TAXONOMY),
-            ),
+            ).rstrip(),
         }],
     )
+    u = getattr(message, "usage", None)
+    if u is not None:
+        usage_totals["calls"] += 1
+        usage_totals["input"] += getattr(u, "input_tokens", 0) or 0
+        usage_totals["output"] += getattr(u, "output_tokens", 0) or 0
+        usage_totals["cache_write"] += getattr(u, "cache_creation_input_tokens", 0) or 0
+        usage_totals["cache_read"] += getattr(u, "cache_read_input_tokens", 0) or 0
     text = message.content[0].text.strip()
     text = text.replace("```json", "").replace("```", "").strip()
 
@@ -1346,6 +1396,8 @@ def main():
             "classified": budget["classified"],
             "reused": budget["reused"],
             "congress_calls": _congress_calls,
+            "claude_tokens": dict(usage_totals),
+            "estimated_claude_cost_usd": estimated_cost_usd(),
             "caught_up": stopped_reason is None,
             "stopped_reason": stopped_reason,
         },
@@ -1354,6 +1406,7 @@ def main():
     print(f"Wrote {len(signals)} signals ({len(updated)} refreshed, "
           f"{budget['classified']} newly classified, {budget['reused']} reused, "
           f"{_congress_calls} Congress.gov calls). Caught up: {stopped_reason is None}.")
+    print(f"Claude usage: {usage_totals} -> estimated cost ${estimated_cost_usd():.2f}")
 
 
 if __name__ == "__main__":
