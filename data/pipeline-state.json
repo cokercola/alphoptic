@@ -1,0 +1,35 @@
+{
+  "watermark": "2026-09-01",
+  "retry": [
+    {
+      "bill_id": "HR9725",
+      "congress": 119,
+      "type": "hr",
+      "number": 9725
+    },
+    {
+      "bill_id": "HRES1469",
+      "congress": 119,
+      "type": "hres",
+      "number": 1469
+    }
+  ],
+  "last_run": {
+    "finished_at": "2026-12-11T03:59:25Z",
+    "changed_reported": 10270,
+    "processed": 226,
+    "classified": 150,
+    "reused": 76,
+    "congress_calls": 710,
+    "claude_tokens": {
+      "input": 15780,
+      "output": 28522,
+      "cache_write": 1554,
+      "cache_read": 231546,
+      "calls": 150
+    },
+    "estimated_claude_cost_usd": 0.5505,
+    "caught_up": false,
+    "stopped_reason": "classification budget"
+  }
+}
